@@ -1,0 +1,6 @@
+{
+  "name": "MediRoute",
+  "description": "AI-Powered Smart Emergency Ambulance & Hospital Bed Availability Router connecting patients, ambulances, hospitals, and emergency coordinators.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
