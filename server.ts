@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import {
   db,
@@ -98,6 +97,11 @@ initDatabase();
 
 const app = express();
 app.use(express.json());
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
 
 function getStateSnapshot() {
   return {
@@ -119,11 +123,35 @@ function getStateSnapshot() {
   };
 }
 
+app.get('/api/health', (_req, res) => {
+  try {
+    const check = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+    if (!check || check.ok !== 1) {
+      res.status(500).json({ ok: false, status: 'unhealthy', error: 'Database check failed.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      status: 'healthy',
+      database: 'sqlite',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      status: 'unhealthy',
+      error: err instanceof Error ? err.message : 'Database health check failed.',
+    });
+  }
+});
+
 app.get('/api/state', (_req, res) => {
   try {
     res.json(getStateSnapshot());
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to load MediRoute operations state.',
+    });
   }
 });
 
@@ -5032,11 +5060,56 @@ ${topHospitals
   }
 });
 
+// Ensure unmatched /api/* routes always return valid JSON instead of SPA HTML
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// Ensure Express body-parse errors and unhandled route errors on /api/* return valid JSON
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj = err as {
+      status?: number;
+      statusCode?: number;
+      type?: string;
+      message?: string;
+    };
+    const rawStatus =
+      typeof errObj?.status === 'number'
+        ? errObj.status
+        : typeof errObj?.statusCode === 'number'
+          ? errObj.statusCode
+          : 500;
+    const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    if (req.originalUrl.startsWith('/api')) {
+      const message =
+        errObj?.type === 'entity.parse.failed'
+          ? 'Invalid JSON payload in API request.'
+          : errObj?.message || 'Internal server error.';
+      res.status(status).json({ error: message });
+      return;
+    }
+    next(err);
+  }
+);
+
 async function startServer() {
   const PORT = 3000;
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (process.env.NODE_ENV !== 'production' || !fs.existsSync(distDir)) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -5054,4 +5127,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start MediRoute server:', err);
+  process.exit(1);
+});

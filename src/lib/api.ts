@@ -36,19 +36,174 @@ import type {
   TrackingTransitionAction,
 } from '../types/mediroute';
 
-async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
-  const data = (await res.json()) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed with status ${res.status}`);
+const RAW_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+
+export type ApiErrorCode =
+  | 'NETWORK_ERROR'
+  | 'TIMEOUT'
+  | 'HTTP_ERROR'
+  | 'NON_JSON_RESPONSE'
+  | 'INVALID_JSON';
+
+export class ApiRequestError extends Error {
+  readonly status?: number;
+  readonly code: ApiErrorCode;
+  readonly contentType?: string;
+
+  constructor(
+    message: string,
+    opts: { status?: number; code: ApiErrorCode; contentType?: string }
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.contentType = opts.contentType;
   }
-  return data;
+}
+
+function buildApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return RAW_API_BASE_URL ? `${RAW_API_BASE_URL}${normalizedPath}` : normalizedPath;
+}
+
+function summarizeNonJsonBody(rawText: string): string {
+  const cleaned = rawText
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Empty response body';
+  return cleaned.length > 140 ? `${cleaned.slice(0, 140)}...` : cleaned;
+}
+
+function isJsonMimeType(contentType: string): boolean {
+  const normalized = contentType.toLowerCase();
+  return normalized.includes('application/json') || normalized.includes('+json');
+}
+
+async function requestJson<T>(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, headers: optionHeaders, ...restOptions } =
+    options ?? {};
+  const targetUrl = buildApiUrl(url);
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      cache: 'no-store',
+      ...restOptions,
+      signal: restOptions.signal ?? controller.signal,
+      headers: {
+        Accept: 'application/json',
+        ...(restOptions.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(optionHeaders ?? {}),
+      },
+    });
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      throw new ApiRequestError(
+        `Request to ${url} timed out after ${Math.round(timeoutMs / 1000)}s. Verify the MediRoute backend server is running and retry.`,
+        { code: 'TIMEOUT' }
+      );
+    }
+    const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+    throw new ApiRequestError(
+      `Network error: unable to reach the MediRoute backend server at ${targetUrl}${detail}. Confirm the server is running and retry.`,
+      { code: 'NETWORK_ERROR' }
+    );
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+
+  const contentType = res.headers.get('content-type') ?? '';
+  const hasJsonContentType = isJsonMimeType(contentType);
+
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch (err) {
+    throw new ApiRequestError(
+      `Failed reading server response from ${url} (HTTP ${res.status}): ${
+        err instanceof Error ? err.message : 'Unknown stream error'
+      }`,
+      { status: res.status, code: 'NETWORK_ERROR', contentType }
+    );
+  }
+
+  if (!res.ok) {
+    if (hasJsonContentType && rawText.trim().length > 0) {
+      try {
+        const parsedErr = JSON.parse(rawText) as { error?: unknown; message?: unknown };
+        const serverMsg =
+          typeof parsedErr.error === 'string'
+            ? parsedErr.error
+            : typeof parsedErr.message === 'string'
+              ? parsedErr.message
+              : null;
+        if (serverMsg) {
+          throw new ApiRequestError(serverMsg, {
+            status: res.status,
+            code: 'HTTP_ERROR',
+            contentType,
+          });
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof ApiRequestError) throw parseErr;
+      }
+    }
+
+    const snippet = summarizeNonJsonBody(rawText);
+    const statusLabel = res.statusText ? ` ${res.statusText}` : '';
+    throw new ApiRequestError(
+      `Backend returned HTTP ${res.status}${statusLabel} for ${url}: ${snippet}`,
+      { status: res.status, code: 'HTTP_ERROR', contentType }
+    );
+  }
+
+  if (!hasJsonContentType) {
+    const snippet = summarizeNonJsonBody(rawText);
+    throw new ApiRequestError(
+      `Unexpected non-JSON response from ${url} (HTTP ${res.status}, Content-Type: "${
+        contentType || 'missing'
+      }"): ${snippet}. Verify the backend server is running and handling /api requests.`,
+      { status: res.status, code: 'NON_JSON_RESPONSE', contentType }
+    );
+  }
+
+  if (!rawText.trim()) {
+    throw new ApiRequestError(
+      `Backend returned an empty JSON body (HTTP ${res.status}) for ${url}.`,
+      { status: res.status, code: 'INVALID_JSON', contentType }
+    );
+  }
+
+  try {
+    return JSON.parse(rawText) as T;
+  } catch (err) {
+    throw new ApiRequestError(
+      `Invalid JSON received from ${url}: ${
+        err instanceof Error ? err.message : 'Malformed JSON payload'
+      }`,
+      { status: res.status, code: 'INVALID_JSON', contentType }
+    );
+  }
 }
 
 export const api = {
+  checkHealth: () =>
+    requestJson<{ ok: boolean; status: string; database: string; timestamp: string }>(
+      '/api/health',
+      { timeoutMs: 8000 }
+    ),
+
   getState: () => requestJson<AppStateSnapshot>('/api/state'),
 
   createRequest: (payload: {

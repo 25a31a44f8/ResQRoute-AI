@@ -44,6 +44,15 @@ export const db = new DatabaseSync(DB_PATH);
 
 export const STALE_THRESHOLD_MINUTES = 30;
 
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  try {
+    return JSON.parse(String(raw)) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export function initDatabase(): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -2054,7 +2063,7 @@ export function seedDemoTrackingData(): void {
 export function getAllHospitals(): Hospital[] {
   const rows = db.prepare('SELECT * FROM hospitals ORDER BY id ASC').all() as Record<string, unknown>[];
   return rows.map((row) => {
-    const facilities = JSON.parse(String(row.facilities)) as string[];
+    const facilities = safeJsonParse<string[]>(row.facilities, []);
     const totalIcuBeds = Number(row.total_icu_beds);
     let capabilityFlags: HospitalCapabilityFlags | undefined;
     if (row.capability_flags) {
@@ -2245,7 +2254,7 @@ export function getAllRequests(): EmergencyRequest[] {
       emergencyType,
       severity,
       requiredBedType: row.required_bed_type as EmergencyRequest['requiredBedType'],
-      requiredFacilities: JSON.parse(String(row.required_facilities)) as string[],
+      requiredFacilities: safeJsonParse<string[]>(row.required_facilities, []),
       requiredSpecialty: row.required_specialty
         ? (String(row.required_specialty) as MedicalSpecialty)
         : fallbackSpec,
@@ -2270,7 +2279,7 @@ export function getAllRequests(): EmergencyRequest[] {
       delayedAlert: Boolean(row.delayed_alert),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
-      timeline: JSON.parse(String(row.timeline)),
+      timeline: safeJsonParse(row.timeline, []),
     };
   });
 }

@@ -105,23 +105,32 @@ export default function App() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retrying, setRetrying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
 
-  const fetchState = useCallback(async () => {
+  const fetchState = useCallback(async (opts?: { isRetry?: boolean }) => {
+    if (opts?.isRetry) {
+      setRetrying(true);
+    }
     try {
-      setErrorMsg(null);
       const snapshot = await api.getState();
+      setErrorMsg(null);
       setState(snapshot);
       setSelectedRequestId((prev) => {
         if (prev && snapshot.requests.some((r) => r.id === prev)) return prev;
         return snapshot.requests[0]?.id ?? null;
       });
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to reach MediRoute backend API.'
+      );
     } finally {
       setLoading(false);
+      setRetrying(false);
     }
   }, []);
 
@@ -304,12 +313,14 @@ export default function App() {
               <span>DEMO MODE · {unreadAlerts} Alerts</span>
             </button>
             <button
-              onClick={() => void fetchState()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              type="button"
+              onClick={() => void fetchState({ isRetry: true })}
+              disabled={loading || retrying}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
               title="Refresh shared state"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Refresh</span>
+              <RefreshCw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">{retrying ? 'Refreshing...' : 'Refresh'}</span>
             </button>
             <button
               onClick={() => handleNavigateModule('request')}
@@ -322,7 +333,7 @@ export default function App() {
 
         {/* Active Viewport */}
         <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6">
-          {loading ? (
+          {loading && !state ? (
             <div className="space-y-4">
               <div className="grid grid-cols-2 gap-4 lg:grid-cols-6">
                 {[1, 2, 3, 4, 5, 6].map((i) => (
@@ -334,19 +345,48 @@ export default function App() {
               </div>
               <div className="h-96 animate-pulse rounded-xl border border-slate-200 bg-white" />
             </div>
-          ) : errorMsg ? (
+          ) : !state && errorMsg ? (
             <div className="rounded-xl border border-red-200 bg-white p-6 text-sm text-[#dc2626]">
               <div className="font-semibold">Unable to load MediRoute operations state</div>
               <p className="mt-1 text-xs text-slate-600">{errorMsg}</p>
               <button
-                onClick={() => void fetchState()}
-                className="mt-4 rounded-lg bg-[#0b1f3a] px-4 py-2 text-xs font-semibold text-white"
+                type="button"
+                onClick={() => void fetchState({ isRetry: true })}
+                disabled={retrying}
+                className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#0b1f3a] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#13325c] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                Retry Connection
+                <RefreshCw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
+                {retrying ? 'Retrying Connection...' : 'Retry Connection'}
               </button>
             </div>
           ) : state ? (
             <>
+              {errorMsg && (
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-[#dc2626]">
+                  <div className="min-w-0 flex-1">
+                    <span className="font-semibold">Backend sync error: </span>
+                    <span className="text-slate-700">{errorMsg}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void fetchState({ isRetry: true })}
+                      disabled={retrying}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0b1f3a] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#13325c] disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${retrying ? 'animate-spin' : ''}`} />
+                      {retrying ? 'Retrying...' : 'Retry Connection'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setErrorMsg(null)}
+                      className="rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
               {activeModule === 'command' && (
                 <CommandDashboard
                   state={state}

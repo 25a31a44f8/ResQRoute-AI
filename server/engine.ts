@@ -315,7 +315,8 @@ export async function computeRoute(
     });
     clearTimeout(timer);
 
-    if (res.ok) {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.includes('json')) {
       const data = (await res.json()) as {
         code?: string;
         routes?: Array<{
@@ -403,6 +404,15 @@ export async function fetchOsrmRoute(
 
     if (!res.ok) {
       return { available: false, leg: null, reason: `OSRM HTTP ${res.status}` };
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('json')) {
+      return {
+        available: false,
+        leg: null,
+        reason: `OSRM returned non-JSON content-type (${contentType || 'unknown'})`,
+      };
     }
 
     const data = (await res.json()) as {
@@ -1600,6 +1610,15 @@ export async function fetchOsrmRoutesWithAlternatives(
         osrmAvailable: false,
         routes: [],
         errorReason: `OSRM OpenStreetMap routing returned HTTP ${res.status}.`,
+      };
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('json')) {
+      return {
+        osrmAvailable: false,
+        routes: [],
+        errorReason: `OSRM returned unexpected content type (${contentType || 'unknown'}).`,
       };
     }
 
