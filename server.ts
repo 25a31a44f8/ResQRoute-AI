@@ -42,6 +42,8 @@ import {
   updateNotificationPreferencesForRole,
   verifyRequestSpecialtyClassification,
   approveAmbulanceAssignmentCoordinator,
+  upsertPatientRecord,
+  backfillPatientsFromRequests,
   STALE_THRESHOLD_MINUTES,
 } from './server/db.ts';
 import {
@@ -97,9 +99,84 @@ initDatabase();
 
 const app = express();
 app.use(express.json());
-app.use('/api', (_req, res, next) => {
+
+function parseAllowedAppOrigin(): string | null {
+  const raw = process.env.APP_URL?.trim();
+  if (!raw || raw === 'MY_APP_URL') return null;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return null;
+  }
+}
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  const appUrlOrigin = parseAllowedAppOrigin();
+  const isAllowedOrigin =
+    !origin ||
+    origin === appUrlOrigin ||
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+    /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin);
+
+  if (origin && isAllowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-MediRoute-Role');
+  }
+
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  // Enforce role-based access control on mutations when X-MediRoute-Role is supplied
+  const rawRole = String(req.headers['x-mediroute-role'] ?? '').trim();
+  if (rawRole && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+    const normalizedRole = rawRole.toLowerCase();
+    const apiPath = req.path;
+    const isCommonMutation =
+      apiPath === '/notifications/read-all' ||
+      apiPath.startsWith('/module8/') ||
+      apiPath.startsWith('/module7/notifications/');
+
+    if (normalizedRole !== 'coordinator' && !isCommonMutation) {
+      let permitted = false;
+      if (normalizedRole === 'hospital') {
+        permitted =
+          apiPath.startsWith('/hospitals') ||
+          apiPath.startsWith('/acceptance-requests') ||
+          apiPath === '/module4/evaluate' ||
+          /^\/requests\/[^/]+\/(select-hospital|confirm-acceptance)$/.test(apiPath) ||
+          apiPath === '/module7/transition';
+      } else if (normalizedRole === 'driver') {
+        permitted =
+          /^\/ambulance-assignments\/[^/]+\/(respond|status)$/.test(apiPath) ||
+          apiPath.startsWith('/ambulance-notifications/') ||
+          /^\/ambulances\/[^/]+$/.test(apiPath) ||
+          apiPath.startsWith('/module6/') ||
+          apiPath === '/module7/transition' ||
+          /^\/requests\/[^/]+\/(advance-stage|toggle-delay)$/.test(apiPath);
+      } else if (normalizedRole === 'requester' || normalizedRole === 'patient') {
+        permitted =
+          apiPath === '/requests' ||
+          /^\/requests\/[^/]+\/location$/.test(apiPath) ||
+          apiPath === '/module7/transition';
+      }
+
+      if (!permitted) {
+        res.status(403).json({
+          error: `Role '${rawRole}' is not authorized for ${req.method} /api${apiPath}. Switch to an authorized role in MediRoute.`,
+        });
+        return;
+      }
+    }
+  }
+
   next();
 });
 
@@ -130,10 +207,25 @@ app.get('/api/health', (_req, res) => {
       res.status(500).json({ ok: false, status: 'unhealthy', error: 'Database check failed.' });
       return;
     }
+    const counts = {
+      patients: (db.prepare('SELECT COUNT(*) AS cnt FROM patients').get() as { cnt: number }).cnt,
+      hospitals: (db.prepare('SELECT COUNT(*) AS cnt FROM hospitals').get() as { cnt: number }).cnt,
+      ambulances: (db.prepare('SELECT COUNT(*) AS cnt FROM ambulances').get() as { cnt: number }).cnt,
+      emergencyRequests: (
+        db.prepare('SELECT COUNT(*) AS cnt FROM emergency_requests').get() as { cnt: number }
+      ).cnt,
+      notifications: (
+        db.prepare('SELECT COUNT(*) AS cnt FROM notifications').get() as { cnt: number }
+      ).cnt,
+      trackingHistory: (
+        db.prepare('SELECT COUNT(*) AS cnt FROM tracking_milestones').get() as { cnt: number }
+      ).cnt,
+    };
     res.json({
       ok: true,
       status: 'healthy',
       database: 'sqlite',
+      counts,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
@@ -212,6 +304,29 @@ app.post('/api/requests', (req, res) => {
 
     const validType: EmergencyType = emergencyType ?? 'Other';
     const validSeverity: SeverityLevel = severity ?? 'High';
+
+    // Guard against duplicate accidental submissions within 8 seconds
+    const recentDuplicate = db
+      .prepare(
+        `SELECT id, created_at FROM emergency_requests
+         WHERE LOWER(patient_name) = LOWER(?) AND contact_number = ? AND emergency_type = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(patientName.trim(), contactNumber.trim(), validType) as
+      | { id?: string; created_at?: string }
+      | undefined;
+
+    if (
+      recentDuplicate?.id &&
+      recentDuplicate.created_at &&
+      Date.now() - new Date(recentDuplicate.created_at).getTime() < 8_000
+    ) {
+      res.status(409).json({
+        error: `Duplicate emergency submission blocked: request ${recentDuplicate.id} for ${patientName.trim()} was just logged seconds ago.`,
+      });
+      return;
+    }
+
     const parsedLat = typeof lat === 'number' && !Number.isNaN(lat) ? lat : 37.7749;
     const parsedLng = typeof lng === 'number' && !Number.isNaN(lng) ? lng : -122.4194;
     const inferred = inferRequirements(validType, validSeverity);
@@ -257,6 +372,15 @@ app.post('/api/requests', (req, res) => {
     const id = `EMR-2026-${seq}-${randSuffix}`;
     const nowIso = new Date().toISOString();
 
+    const patientId = upsertPatientRecord({
+      fullName: patientName.trim(),
+      contactNumber: contactNumber.trim(),
+      alternateContactNumber: alternateContactNumber?.trim() || null,
+      age: typeof patientAge === 'number' && Number.isFinite(patientAge) ? patientAge : null,
+      gender: gender?.trim() || null,
+      timestamp: nowIso,
+    });
+
     const timeline: TimelineEntry[] = [
       {
         stage: 1,
@@ -274,8 +398,9 @@ app.post('/api/requests', (req, res) => {
         location_source, notes, stage, assigned_ambulance_id, selected_hospital_id,
         hospital_acceptance_confirmed, eta_minutes, distance_km, delayed_alert,
         created_at, updated_at, timeline,
-        required_specialty, coordinator_approval_status, coordinator_verified_by, coordinator_verified_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        required_specialty, coordinator_approval_status, coordinator_verified_by, coordinator_verified_at,
+        patient_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       patientName.trim(),
@@ -302,7 +427,8 @@ app.post('/api/requests', (req, res) => {
       chosenSpecialty,
       approvalStatus,
       verifier,
-      coordinatorVerified ? nowIso : null
+      coordinatorVerified ? nowIso : null,
+      patientId
     );
 
     addNotification({
@@ -1872,6 +1998,7 @@ app.post('/api/notifications/read-all', (_req, res) => {
 app.post('/api/demo/reset', (_req, res) => {
   try {
     seedDemoData();
+    backfillPatientsFromRequests();
     res.json({ state: getStateSnapshot() });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -5105,7 +5232,8 @@ app.use(
 );
 
 async function startServer() {
-  const PORT = 3000;
+  const PORT =
+    process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (process.env.NODE_ENV !== 'production' || !fs.existsSync(distDir)) {

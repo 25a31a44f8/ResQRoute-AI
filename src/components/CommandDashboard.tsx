@@ -62,12 +62,14 @@ export function CommandDashboard({
     });
 
   const totalRequests = requests.length;
-  const activeAmbulances = ambulances.filter(
-    (a) => a.status !== 'Available' && a.status !== 'Maintenance'
+  const activeEmergencies = requests.filter((r) => r.stage < 8).length;
+  const assignedAmbulances = ambulances.filter(
+    (a) => a.status !== 'Available' && a.status !== 'Maintenance' && a.status !== 'Out of Service'
   ).length;
   const availableAmbulances = ambulances.filter((a) => a.status === 'Available').length;
   const availableHospitals = hospitals.filter((h) => h.acceptanceStatus === 'Accepting').length;
   const availableIcuBeds = hospitals.reduce((sum, h) => sum + h.availableIcuBeds, 0);
+  const availableGeneralBeds = hospitals.reduce((sum, h) => sum + h.availableGeneralBeds, 0);
   const pendingRequests = requests.filter((r) => r.stage === 1).length;
   const completedEmergencies = requests.filter((r) => r.stage === 8).length;
 
@@ -91,29 +93,36 @@ export function CommandDashboard({
   });
 
   const selectedRequest: EmergencyRequest | null =
-    requests.find((r) => r.id === selectedRequestId) ?? null;
+    requests.find((r) => r.id === selectedRequestId) ?? requests[0] ?? null;
 
   const kpis = [
     {
       label: 'Total Emergency Requests',
       value: totalRequests,
-      sub: `${requests.filter((r) => r.stage < 8).length} active in pipeline`,
+      sub: `${pendingRequests} awaiting initial dispatch`,
       icon: Activity,
       tone: 'text-[#0b1f3a]',
     },
     {
-      label: 'Active Ambulances',
-      value: activeAmbulances,
-      sub: `${availableAmbulances} units ready for dispatch`,
-      icon: AmbulanceIcon,
-      tone: 'text-[#1d4ed8]',
+      label: 'Active Emergencies',
+      value: activeEmergencies,
+      sub: `${delayedRequests.length} delayed alerts flagged`,
+      icon: Clock,
+      tone: activeEmergencies > 0 ? 'text-[#dc2626]' : 'text-slate-700',
     },
     {
-      label: 'Accepting Hospitals',
-      value: availableHospitals,
-      sub: `${hospitals.length} total network facilities`,
-      icon: Building2,
-      tone: 'text-[#0d9488]',
+      label: 'Available Ambulances',
+      value: availableAmbulances,
+      sub: `${ambulances.length} total registered fleet`,
+      icon: AmbulanceIcon,
+      tone: 'text-[#16a34a]',
+    },
+    {
+      label: 'Assigned Ambulances',
+      value: assignedAmbulances,
+      sub: 'En route, on-scene, or transporting',
+      icon: AmbulanceIcon,
+      tone: 'text-[#1d4ed8]',
     },
     {
       label: 'Available ICU Beds',
@@ -123,11 +132,18 @@ export function CommandDashboard({
       tone: availableIcuBeds < 5 ? 'text-[#d97706]' : 'text-[#0d9488]',
     },
     {
-      label: 'Pending Dispatch',
-      value: pendingRequests,
-      sub: 'Awaiting ambulance or hospital route',
-      icon: Clock,
-      tone: pendingRequests > 0 ? 'text-[#dc2626]' : 'text-slate-700',
+      label: 'Available General Beds',
+      value: availableGeneralBeds,
+      sub: `${hospitals.reduce((s, h) => s + h.totalGeneralBeds, 0)} total general capacity`,
+      icon: BedDouble,
+      tone: 'text-[#0b1f3a]',
+    },
+    {
+      label: 'Registered Hospitals',
+      value: hospitals.length,
+      sub: `${availableHospitals} currently accepting`,
+      icon: Building2,
+      tone: 'text-[#0d9488]',
     },
     {
       label: 'Completed Emergencies',
@@ -229,7 +245,7 @@ export function CommandDashboard({
       )}
 
       {/* KPI Grid */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {kpis.map((kpi) => {
           const Icon = kpi.icon;
           return (
@@ -560,6 +576,149 @@ export function CommandDashboard({
               )}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Live Hospital Availability, Ambulance Tracking & Selected Emergency Timeline */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        {/* Hospital Availability Table */}
+        <div className="rounded-xl border border-slate-200 bg-white">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#0b1f3a]">Hospital Bed Availability</h2>
+              <p className="text-[11px] text-slate-500">Live ICU & General capacity</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateModule('beds')}
+              className="text-xs font-medium text-[#1d4ed8] hover:underline"
+            >
+              Manage Beds
+            </button>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {hospitals.length === 0 ? (
+              <div className="p-4 text-xs text-slate-500">No hospitals registered.</div>
+            ) : (
+              hospitals.slice(0, 6).map((h) => (
+                <div key={h.id} className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-[#0b1f3a]">{h.name}</div>
+                    <div className="text-[11px] text-slate-500">
+                      Updated {formatRelativeAge(h.lastUpdated)}
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono-tabular font-semibold text-[#0d9488]">
+                      ICU {h.availableIcuBeds}/{h.totalIcuBeds} · Gen {h.availableGeneralBeds}/{h.totalGeneralBeds}
+                    </div>
+                    <div
+                      className={`text-[10px] font-semibold ${
+                        h.acceptanceStatus === 'Accepting'
+                          ? 'text-[#16a34a]'
+                          : h.acceptanceStatus === 'Conditional'
+                            ? 'text-[#d97706]'
+                            : 'text-[#dc2626]'
+                      }`}
+                    >
+                      {h.acceptanceStatus}
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        {/* Ambulance Tracking Overview */}
+        <div className="rounded-xl border border-slate-200 bg-white">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#0b1f3a]">Ambulance Fleet Tracking</h2>
+              <p className="text-[11px] text-slate-500">Live unit status & active assignments</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateModule('ambulances')}
+              className="text-xs font-medium text-[#1d4ed8] hover:underline"
+            >
+              Fleet Dispatch
+            </button>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {ambulances.length === 0 ? (
+              <div className="p-4 text-xs text-slate-500">No ambulances registered.</div>
+            ) : (
+              ambulances.slice(0, 6).map((a) => (
+                <div key={a.id} className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-mono-tabular font-semibold text-[#0b1f3a]">
+                      {a.id} · {a.driverName}
+                    </div>
+                    <div className="truncate text-[11px] text-slate-500">{a.locationLabel}</div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <span
+                      className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        a.status === 'Available'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-blue-50 text-[#1d4ed8]'
+                      }`}
+                    >
+                      {a.status}
+                    </span>
+                    {a.assignedRequestId && (
+                      <div className="font-mono-tabular mt-0.5 text-[10px] text-slate-500">
+                        {a.assignedRequestId}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        {/* Selected Emergency Status Timeline */}
+        <div className="rounded-xl border border-slate-200 bg-white">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#0b1f3a]">Emergency Status Timeline</h2>
+              <p className="text-[11px] text-slate-500">
+                {selectedRequest ? `${selectedRequest.id} · ${selectedRequest.patientName}` : 'Select an incident'}
+              </p>
+            </div>
+            {selectedRequest && (
+              <button
+                type="button"
+                onClick={() => onNavigateModule('tracking', selectedRequest.id)}
+                className="text-xs font-medium text-[#1d4ed8] hover:underline"
+              >
+                Full Tracking
+              </button>
+            )}
+          </div>
+          <div className="max-h-[300px] divide-y divide-slate-100 overflow-y-auto p-2">
+            {!selectedRequest || selectedRequest.timeline.length === 0 ? (
+              <div className="p-4 text-xs text-slate-500">
+                Select an emergency request above to inspect its status timeline.
+              </div>
+            ) : (
+              [...selectedRequest.timeline].reverse().map((entry, idx) => (
+                <div key={`${entry.stage}-${idx}`} className="px-2 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#0b1f3a]">
+                      Stage {entry.stage}: {entry.label}
+                    </span>
+                    <span className="font-mono-tabular text-[10px] text-slate-400">
+                      {formatRelativeAge(entry.timestamp)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600">{entry.note}</div>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </div>
     </div>

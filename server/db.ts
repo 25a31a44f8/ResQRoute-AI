@@ -284,6 +284,17 @@ export function initDatabase(): void {
       general_status_updates INTEGER NOT NULL DEFAULT 1,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS patients (
+      id TEXT PRIMARY KEY,
+      full_name TEXT NOT NULL,
+      contact_number TEXT NOT NULL,
+      alternate_contact_number TEXT,
+      age INTEGER,
+      gender TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   const existingHospitalCols = (
@@ -341,6 +352,7 @@ export function initDatabase(): void {
     ['coordinator_approval_status', 'TEXT'],
     ['coordinator_verified_by', 'TEXT'],
     ['coordinator_verified_at', 'TEXT'],
+    ['patient_id', 'TEXT'],
   ];
   for (const [colName, colType] of extraRequestCols) {
     if (!existingRequestCols.includes(colName)) {
@@ -387,6 +399,7 @@ export function initDatabase(): void {
   } else {
     backfillSeededHospitalSpecialties();
     backfillSeededAmbulanceDetails();
+    backfillPatientsFromRequests();
     const accCount = db
       .prepare('SELECT COUNT(*) as cnt FROM hospital_acceptance_requests')
       .get() as { cnt: number };
@@ -1004,6 +1017,81 @@ function seedDemoAmbulanceAssignments(): void {
   }
 }
 
+export function upsertPatientRecord(payload: {
+  id?: string;
+  fullName: string;
+  contactNumber: string;
+  alternateContactNumber?: string | null;
+  age?: number | null;
+  gender?: string | null;
+  timestamp?: string;
+}): string {
+  const nowIso = payload.timestamp ?? new Date().toISOString();
+  const normalizedPhone = payload.contactNumber.trim();
+  const normalizedName = payload.fullName.trim();
+  const existing = db
+    .prepare('SELECT id FROM patients WHERE LOWER(full_name) = LOWER(?) AND contact_number = ? LIMIT 1')
+    .get(normalizedName, normalizedPhone) as { id?: string } | undefined;
+
+  const patientId =
+    existing?.id ??
+    payload.id ??
+    `PAT-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+
+  if (existing?.id) {
+    db.prepare(`
+      UPDATE patients
+      SET alternate_contact_number = COALESCE(?, alternate_contact_number),
+          age = COALESCE(?, age),
+          gender = COALESCE(?, gender),
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      payload.alternateContactNumber ?? null,
+      typeof payload.age === 'number' && Number.isFinite(payload.age) ? payload.age : null,
+      payload.gender ?? null,
+      nowIso,
+      patientId
+    );
+  } else {
+    db.prepare(`
+      INSERT OR IGNORE INTO patients (
+        id, full_name, contact_number, alternate_contact_number, age, gender, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      patientId,
+      normalizedName,
+      normalizedPhone,
+      payload.alternateContactNumber ?? null,
+      typeof payload.age === 'number' && Number.isFinite(payload.age) ? payload.age : null,
+      payload.gender ?? null,
+      nowIso,
+      nowIso
+    );
+  }
+  return patientId;
+}
+
+export function backfillPatientsFromRequests(): void {
+  const rows = db
+    .prepare('SELECT id, patient_id, patient_name, contact_number, created_at, updated_at FROM emergency_requests')
+    .all() as Array<Record<string, unknown>>;
+  const updateReqStmt = db.prepare('UPDATE emergency_requests SET patient_id = ? WHERE id = ?');
+  for (const row of rows) {
+    const reqId = String(row.id);
+    const existingPatientId = row.patient_id ? String(row.patient_id) : undefined;
+    const patientId = upsertPatientRecord({
+      id: existingPatientId || `PAT-${reqId.replace(/^EMR-/, '')}`,
+      fullName: String(row.patient_name || 'Unknown Patient'),
+      contactNumber: String(row.contact_number || 'N/A'),
+      timestamp: String(row.created_at || new Date().toISOString()),
+    });
+    if (!existingPatientId) {
+      updateReqStmt.run(patientId, reqId);
+    }
+  }
+}
+
 export function seedDemoData(): void {
   const now = Date.now();
   const minsAgo = (m: number) => new Date(now - m * 60_000).toISOString();
@@ -1020,6 +1108,7 @@ export function seedDemoData(): void {
     DELETE FROM hospital_bed_history;
     DELETE FROM notifications;
     DELETE FROM emergency_requests;
+    DELETE FROM patients;
     DELETE FROM ambulances;
     DELETE FROM hospitals;
   `);

@@ -38,6 +38,19 @@ import type {
 
 const RAW_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const LAST_SYNCED_STATE_KEY = 'mediroute_last_synced_state_v1';
+
+export type AppRole = 'Coordinator' | 'Hospital' | 'Driver' | 'Requester';
+
+let activeApiRole: AppRole = 'Coordinator';
+
+export function setActiveApiRole(role: AppRole): void {
+  activeApiRole = role;
+}
+
+export function getActiveApiRole(): AppRole {
+  return activeApiRole;
+}
 
 export type ApiErrorCode =
   | 'NETWORK_ERROR'
@@ -85,7 +98,18 @@ function isJsonMimeType(contentType: string): boolean {
   return normalized.includes('application/json') || normalized.includes('+json');
 }
 
-async function requestJson<T>(
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function isRetryableApiError(err: unknown): boolean {
+  if (!(err instanceof ApiRequestError)) return false;
+  if (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT') return true;
+  if (err.code === 'HTTP_ERROR' && err.status && [502, 503, 504].includes(err.status)) return true;
+  return false;
+}
+
+async function performSingleRequest<T>(
   url: string,
   options?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
@@ -103,6 +127,7 @@ async function requestJson<T>(
       signal: restOptions.signal ?? controller.signal,
       headers: {
         Accept: 'application/json',
+        'X-MediRoute-Role': activeApiRole,
         ...(restOptions.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...(optionHeaders ?? {}),
       },
@@ -197,14 +222,215 @@ async function requestJson<T>(
   }
 }
 
+async function requestJson<T>(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number; maxRetries?: number }
+): Promise<T> {
+  const method = (options?.method ?? 'GET').toUpperCase();
+  const isIdempotentRead = method === 'GET' || method === 'HEAD';
+  const maxRetries = options?.maxRetries ?? (isIdempotentRead ? 2 : 0);
+
+  let attempt = 0;
+  let lastError: unknown;
+  while (attempt <= maxRetries) {
+    try {
+      return await performSingleRequest<T>(url, options);
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxRetries || !isIdempotentRead || !isRetryableApiError(err)) {
+        throw err;
+      }
+      const backoffMs = 450 * (attempt + 1);
+      await sleepMs(backoffMs);
+      attempt += 1;
+    }
+  }
+  throw lastError;
+}
+
+export function normalizeStateSnapshot(raw: unknown): AppStateSnapshot {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiRequestError(
+      'Invalid MediRoute operations state payload received from backend.',
+      { code: 'INVALID_JSON' }
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const safeArray = <T>(val: unknown): T[] => (Array.isArray(val) ? (val as T[]) : []);
+
+  return {
+    hospitals: safeArray<Hospital>(obj.hospitals),
+    hospitalBedHistory: safeArray(obj.hospitalBedHistory),
+    hospitalAcceptanceRequests: safeArray(obj.hospitalAcceptanceRequests),
+    ambulances: safeArray<Ambulance>(obj.ambulances),
+    ambulanceAssignments: safeArray(obj.ambulanceAssignments),
+    ambulanceNotifications: safeArray(obj.ambulanceNotifications),
+    routeDeviationEvents: safeArray(obj.routeDeviationEvents),
+    trackingMilestones: safeArray(obj.trackingMilestones),
+    trackingNotifications: safeArray(obj.trackingNotifications),
+    automatedAlerts: safeArray(obj.automatedAlerts),
+    notificationPreferences: safeArray(obj.notificationPreferences),
+    requests: safeArray<EmergencyRequest>(obj.requests),
+    notifications: safeArray(obj.notifications),
+    staleThresholdMinutes:
+      typeof obj.staleThresholdMinutes === 'number' &&
+      Number.isFinite(obj.staleThresholdMinutes) &&
+      obj.staleThresholdMinutes > 0
+        ? obj.staleThresholdMinutes
+        : 30,
+    demoMode: typeof obj.demoMode === 'boolean' ? obj.demoMode : true,
+  };
+}
+
+export function saveLastSyncedState(snapshot: AppStateSnapshot): void {
+  try {
+    window.localStorage.setItem(
+      LAST_SYNCED_STATE_KEY,
+      JSON.stringify({ savedAt: new Date().toISOString(), snapshot })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadLastSyncedState(): { savedAt: string; snapshot: AppStateSnapshot } | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_SYNCED_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: unknown; snapshot?: unknown };
+    if (!parsed || typeof parsed !== 'object' || !parsed.snapshot) return null;
+    return {
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString(),
+      snapshot: normalizeStateSnapshot(parsed.snapshot),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function createOfflineDemoFallbackSnapshot(): {
+  savedAt: string | null;
+  snapshot: AppStateSnapshot;
+} {
+  const cached = loadLastSyncedState();
+  if (cached) {
+    return { savedAt: cached.savedAt, snapshot: cached.snapshot };
+  }
+  const nowIso = new Date().toISOString();
+  return {
+    savedAt: null,
+    snapshot: {
+      hospitals: [
+        {
+          id: 'HSP-01',
+          name: 'St. Jude Trauma & Heart Center (Offline Snapshot)',
+          address: '1420 Divisadero Medical Pkwy, San Francisco',
+          hospitalType: 'Multi-Speciality',
+          city: 'San Francisco',
+          state: 'CA',
+          isDemo: true,
+          lat: 37.7849,
+          lng: -122.4394,
+          totalGeneralBeds: 120,
+          availableGeneralBeds: 18,
+          reservedGeneralBeds: 9,
+          totalIcuBeds: 32,
+          availableIcuBeds: 6,
+          reservedIcuBeds: 4,
+          facilities: ['Trauma Level I', 'Cath Lab', 'Cardiac ICU', 'Surgical ER', 'CT/MRI 24x7'],
+          specialistsAvailable: ['Cardiologist', 'Trauma Surgeon', 'Emergency Physician'],
+          receivingCapability: 'Full Trauma & ALS',
+          acceptanceStatus: 'Accepting',
+          lastUpdated: nowIso,
+        },
+      ],
+      hospitalBedHistory: [],
+      hospitalAcceptanceRequests: [],
+      ambulances: [
+        {
+          id: 'AMB-101',
+          callsign: 'MEDIC-101',
+          driverName: 'Marcus Reed',
+          type: 'Critical Care Ambulance',
+          status: 'Available',
+          lat: 37.779,
+          lng: -122.429,
+          locationLabel: 'Civic Center Staging Post',
+          equipment: ['Defibrillator', 'Oxygen Support', 'ICU Support'],
+          cardiacMonitoring: true,
+          respiratorySupport: true,
+          assignedRequestId: null,
+          speedKmh: 48,
+          lastUpdated: nowIso,
+          isDemo: true,
+        },
+      ],
+      ambulanceAssignments: [],
+      ambulanceNotifications: [],
+      routeDeviationEvents: [],
+      trackingMilestones: [],
+      trackingNotifications: [],
+      automatedAlerts: [],
+      notificationPreferences: [],
+      requests: [
+        {
+          id: 'EMR-OFFLINE-001',
+          patientName: 'Offline Demo Case',
+          contactNumber: '(415) 555-0199',
+          emergencyType: 'Cardiac Emergency',
+          severity: 'Critical',
+          requiredBedType: 'ICU',
+          requiredFacilities: ['Cath Lab', 'Cardiac ICU'],
+          requiredSpecialty: 'Cardiologist',
+          coordinatorApprovalStatus: 'Pending Coordinator Review',
+          locationLabel: 'Market St & 7th, San Francisco',
+          lat: 37.7786,
+          lng: -122.4126,
+          locationSource: 'Simulated GPS',
+          notes: 'Read-only offline fallback record shown because backend is disconnected.',
+          stage: 1,
+          assignedAmbulanceId: null,
+          selectedHospitalId: null,
+          hospitalAcceptanceConfirmed: false,
+          etaMinutes: null,
+          distanceKm: null,
+          delayedAlert: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          timeline: [
+            {
+              stage: 1,
+              label: 'Emergency Request Received',
+              timestamp: nowIso,
+              actor: 'Offline Fallback',
+              note: 'Reconnect to MediRoute backend to submit or dispatch live requests.',
+            },
+          ],
+        },
+      ],
+      notifications: [],
+      staleThresholdMinutes: 30,
+      demoMode: true,
+    },
+  };
+}
+
 export const api = {
   checkHealth: () =>
-    requestJson<{ ok: boolean; status: string; database: string; timestamp: string }>(
-      '/api/health',
-      { timeoutMs: 8000 }
-    ),
+    requestJson<{
+      ok: boolean;
+      status: string;
+      database: string;
+      counts?: Record<string, number>;
+      timestamp: string;
+    }>('/api/health', { timeoutMs: 8000, maxRetries: 1 }),
 
-  getState: () => requestJson<AppStateSnapshot>('/api/state'),
+  getState: async (): Promise<AppStateSnapshot> => {
+    const raw = await requestJson<unknown>('/api/state', { maxRetries: 2 });
+    const normalized = normalizeStateSnapshot(raw);
+    saveLastSyncedState(normalized);
+    return normalized;
+  },
 
   createRequest: (payload: {
     patientName: string;
